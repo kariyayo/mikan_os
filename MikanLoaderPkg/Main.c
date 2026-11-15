@@ -177,7 +177,7 @@ EFI_STATUS EFIAPI UefiMain(
     EFI_STATUS status;
     Print(L"Hello, Mikan World!\n");
 
-    // mmap
+    // UEFIの(Boot Services)の gBS->GetMemoryMap を使ってメモリマップを取得
     CHAR8 memmap_buf[4096 * 4];
     struct MemoryMap memmap = {sizeof(memmap_buf), memmap_buf, 0, 0, 0, 0};
     status = GetMemoryMap(&memmap);
@@ -186,6 +186,8 @@ EFI_STATUS EFIAPI UefiMain(
         Halt();
     }
 
+
+    // UEFIの SimpleFileSystem を使ってルートを取得
     EFI_FILE_PROTOCOL* root_dir;
     status = OpenRootDir(image_handle, &root_dir);
     if (EFI_ERROR(status)) {
@@ -193,6 +195,8 @@ EFI_STATUS EFIAPI UefiMain(
         Halt();
     }
 
+
+    // メモリマップを保存する（デバッグ用）
     EFI_FILE_PROTOCOL* memmap_file;
     status = root_dir->Open(
             root_dir, &memmap_file, L"\\memmap",
@@ -214,7 +218,7 @@ EFI_STATUS EFIAPI UefiMain(
     }
 
 
-    // display
+    // gBS->OpenProtocol 等を使って画面情報を取得(GOP: Graphics Output Protocol)
     EFI_GRAPHICS_OUTPUT_PROTOCOL* gop;
     status = OpenGOP(image_handle, &gop);
     if (EFI_ERROR(status)) {
@@ -237,7 +241,7 @@ EFI_STATUS EFIAPI UefiMain(
     }
 
 
-    // read kernel
+    // elfファイルを読む
     EFI_FILE_PROTOCOL* kernel_file;
     status = root_dir->Open(
             root_dir, &kernel_file, L"\\kernel.elf",
@@ -272,6 +276,8 @@ EFI_STATUS EFIAPI UefiMain(
         Halt();
     }
 
+
+    // カーネル用のメモリ確保と配置
     Elf64_Ehdr* kernel_ehdr = (Elf64_Ehdr*)kernel_buffer;
     UINT64 kernel_first_addr, kernel_last_addr;
     CalcLoadAddressRange(kernel_ehdr, &kernel_first_addr, &kernel_last_addr);
