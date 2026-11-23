@@ -22,3 +22,6 @@ const size_t kPageDirectoryCount = 64;
  * 最終的にCR3レジスタが正しく設定されたページアドレスを指すようになる。
  */
 void SetupIdentityPageTable();
+
+void InitializePaging();
+

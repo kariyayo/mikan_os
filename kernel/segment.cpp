@@ -40,6 +40,9 @@ void SetDataSegment(SegmentDescriptor& desc,
     desc.bits.default_operation_size = 1;
 }
 
+/**
+ * GDT (Global Descriptor Table) をUEFIアプリケーションが確保したスタック領域からOSが確保したメモリに移動
+ */
 void SetupSegments() {
     gdt[0].data = 0;
     SetCodeSegment(gdt[1], DescriptorType::kExecuteRead, 0, 0, 0xfffff);
@@ -47,5 +50,15 @@ void SetupSegments() {
 
     // GDTをCPUに登録する
     LoadGDT(sizeof(gdt) - 1, reinterpret_cast<uintptr_t>(&gdt[0]));
+}
+
+// 書籍の「8.5 セグメンテーションの設定」で解説されてる
+void InitializeSegmentation() {
+    SetupSegments();
+
+    // セグメントレジスタがヌルディスクリプタを指すようにしておく（使わないので）
+    SetDSAll(kKernelDS);
+    // コードセグメントレジスタ(CS)とスタックレジスタ(SS)を設定する
+    SetCSSS(kKernelCS, kKernelSS);
 }
 

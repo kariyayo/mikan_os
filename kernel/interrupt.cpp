@@ -6,6 +6,9 @@
 
 #include "interrupt.hpp"
 
+#include "asmfunc.h"
+#include "segment.hpp"
+
 std::array<InterruptDescriptor, 256> idt;
 
 void SetIDTEntry(InterruptDescriptor& desc,
@@ -25,3 +28,26 @@ void NotifyEndOfInterrupt() {
     // レジスタへの書き込みをCPU側のトリガーにしている
     *end_of_interrupt = 0;
 }
+
+namespace {
+    std::deque<Message>* msg_queue;
+
+    __attribute__((interrupt))
+    void IntHandlerXHCI(InterruptFrame* frame) {
+        msg_queue->push_back(Message{Message::kInterruptXHCI});
+        NotifyEndOfInterrupt();
+    }
+}
+
+void InitializeInterrupt(std::deque<Message>* msg_queue) {
+    ::msg_queue = msg_queue;
+
+    // 割り込みハンドラを登録 (InterruptVector::kXHCIに対する)
+    SetIDTEntry(idt[InterruptVector::kXHCI],
+            MakeIDTAttr(DescriptorType::kInterruptGate, 0),
+            reinterpret_cast<uint64_t>(IntHandlerXHCI),
+            kKernelCS);
+    // 割り込み記述子をCPUに登録
+    LoadIDT(sizeof(idt) - 1, reinterpret_cast<uintptr_t>(&idt[0]));
+}
+

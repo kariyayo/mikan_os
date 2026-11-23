@@ -1,6 +1,9 @@
 #include "usb/xhci/xhci.hpp"
 
+#include <cstring>
 #include "logger.hpp"
+#include "pci.hpp"
+#include "interrupt.hpp"
 #include "usb/setupdata.hpp"
 #include "usb/device.hpp"
 #include "usb/descriptor.hpp"
@@ -332,6 +335,26 @@ namespace {
         // ハンドオフ完了
         Log(kDebug, "OS has owned xHC\n");
     }
+
+    void SwitchEhci2Xhci(const pci::Device& xhc_dev) {
+        bool intel_ehc_exist = false;
+        for (int i = 0; i < pci::num_device; ++i) {
+            if (pci::devices[i].class_code.Match(0x0cu, 0x03u, 0x20u) &&
+                    0x8086 == pci::ReadVendorId(pci::devices[i])) {
+                intel_ehc_exist = true;
+            }
+        }
+        if (!intel_ehc_exist) {
+            return;
+        }
+
+        uint32_t superspeed_ports = pci::ReadConfReg(xhc_dev, 0xdc); //USB3PRM
+        pci::WriteConfReg(xhc_dev, 0xd8, superspeed_ports); // USB3_PSSEN
+        uint32_t ehci2xhci_ports = pci::ReadConfReg(xhc_dev, 0xd4); // XUSB2PRM
+        pci::WriteConfReg(xhc_dev, 0xd0, ehci2xhci_ports); // XUSB2PR
+        Log(kDebug, "SwitchEhci2Xhci: ss = %02, xHCI = %02x\n",
+                superspeed_ports, ehci2xhci_ports);
+    }
 }
 
 namespace usb::xhci {
@@ -558,4 +581,98 @@ namespace usb::xhci {
 
         return err;
     }
+
+    Controller* controller;
+
+    void Initialize() {
+        pci::Device* xhc_dev = nullptr;
+        for (int i = 0; i < pci::num_device; ++i) {
+            // ベースクラス 0x0c (シリアルバスのコントローラ全体), サブクラス 0x03 (USB), インタフェース 0x03 (xHCI)
+            if (pci::devices[i].class_code.Match(0x0cu, 0x03u, 0x30u)) {
+                xhc_dev = &pci::devices[i];
+                // Intel製を優先してxHCを探す（著者の経験上、Intel製がメインのコントローラである可能性が高いらしい）
+                if (0x8086 == pci::ReadVendorId(*xhc_dev)) {
+                    break;
+                }
+            }
+        }
+
+        if (xhc_dev) {
+            Log(kInfo, "xHC has been found: %d.%d.%d\n",
+                    xhc_dev->bus, xhc_dev->device, xhc_dev->function);
+        } else {
+            Log(kError, "xHC has not been found\n");
+            exit(1);
+        }
+
+        // MSI割り込みを有効化 (InterruptVector::kXHCIを指定する)
+        const uint8_t bsp_local_apic_id = *reinterpret_cast<const uint32_t*>(0xfee00020) >> 24;
+        pci::ConfigureMSIFixedDestination(
+                *xhc_dev,
+                bsp_local_apic_id,
+                pci::MSITriggerMode::kLevel,
+                pci::MSIDeliveryMode::kFixed,
+                InterruptVector::kXHCI,
+                0);
+
+        // 追加（実機・PCIeカードだとUEFIが自動的にBit1とBit2を立ててくれなかった
+        uint16_t cmd = pci::ReadConfReg(*xhc_dev, 0x04);
+        Log(kDebug, "xHC PCI Command before: 0x%04x\n", cmd);
+        // 0000 0000 0000 0110 とOR演算して、Bit1とBit2を立てる
+        //   - Bit1 (Memory Space Enable): 1 にすると、このデバイスのメモリマップドI/O (MMIO) が有効になる
+        //   - Bit2 (Bus Master Enable): 1 にすると、このデバイスがバスマスター（DMA：ダイレクト・メモリ・アクセス）として振る舞えるようになる。xHCI コントローラは、OSのメインメモリにある Ring や TRB（転送要求ブロック）を「自分から読みに行き、結果をメモリに書き込む」という動作をしますが、このビットが0だとコントローラはメモリに一切アクセスできない
+        cmd |= 0x0006;
+        pci::WriteConfReg(*xhc_dev, 0x04, cmd);
+        Log(kDebug, "xHC PCI Command after: 0x%04x\n", pci::ReadConfReg(*xhc_dev, 0x04));
+        // 追加ここまで
+
+        // BAR0 (PCIコンフィギュレーション空間の Base Address Register 0）から、
+        // xHCのMMIOアドレスを読む
+        const WithError<uint64_t> xhc_bar = pci::ReadBar(*xhc_dev, 0);
+        Log(kDebug, "ReadBar: %s\n", xhc_bar.error.Name());
+        const uint64_t xhc_mmio_base = xhc_bar.value & ~static_cast<uint64_t>(0xf);
+        Log(kDebug, "xHC mmio_base = %08lx\n", xhc_mmio_base);
+
+        // xHCの初期化と起動
+        usb::xhci::controller = new Controller{xhc_mmio_base};
+        Controller& xhc = *usb::xhci::controller;
+        if (0x8086 == pci::ReadVendorId(*xhc_dev)) {
+            SwitchEhci2Xhci(*xhc_dev);
+        }
+        if (auto err = xhc.Initialize()) {
+            Log(kError, "xhc initialize failed: %s\n", err.Name());
+            exit(1);
+        }
+
+        Log(kInfo, "xC starting\n");
+        xhc.Run();
+
+        // USBポートを調べて接続済みポートの設定をする
+        for (int i = 1; i <= xhc.MaxPorts(); ++i) {
+            auto port = xhc.PortAt(i);
+            Log(kDebug, "Port %d: IsConnected=%d\n", i, port.IsConnected());
+            if (port.IsConnected()) {
+                // IsConnected() で確認した後、ポートのリセットをする
+                // USBデバイスは、まだ正常な通信プロトコルに乗れる状態ではなく、
+                // ホスト側から差込口に一定時間リセット信号を流すことで、
+                // USBデバイス側の内部コントローラが初期化され、
+                // 「自分はどの通信速度で動くか」をxHC側に報告してくる。
+                if (auto err = ConfigurePort(xhc, port)) {
+                    Log(kError, "failed to configure port: %s at %s:%d\n",
+                            err.Name(), err.File(), err.Line());
+                    continue;
+                }
+            }
+        }
+    }
+
+    void ProcessEvents() {
+        while (controller->PrimaryEventRing()->HasFront()) {
+            if (auto err = ProcessEvent(*controller)) {
+                Log(kError, "Error while ProcessEvent: %s at %s:%d\n",
+                        err.Name(), err.File(), err.Line());
+            }
+        }
+    }
 }
+
