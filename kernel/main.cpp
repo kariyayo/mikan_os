@@ -29,6 +29,8 @@
 #include "window.hpp"
 #include "layer.hpp"
 #include "message.hpp"
+#include "timer.hpp"
+#include "acpi.hpp"
 
 int printk(const char* format, ...) {
     va_list ap;
@@ -69,7 +71,8 @@ alignas(16) uint8_t kernel_main_stack[1024 * 1024];
 // asmfunc.asmから kernel_main_stack をセットした後に呼ばれる
 extern "C" void KernelMainNewStack(
         const FrameBufferConfig& frame_buffer_config_ref,
-        const MemoryMap& memory_map_ref) {
+        const MemoryMap& memory_map_ref,
+        const acpi::RSDP& acpi_table) {
     MemoryMap memory_map{memory_map_ref};
 
     InitializeGraphics(frame_buffer_config_ref);
@@ -116,12 +119,19 @@ extern "C" void KernelMainNewStack(
     InitializeMouse();
     layer_manager->Draw({{0, 0}, ScreenSize()});
 
+    acpi::Initialize(acpi_table);
+    InitializeLAPICTimer(*main_queue);
+    timer_manager->AddTimer(Timer(200, 2));
+    timer_manager->AddTimer(Timer(600, -1));
+
     char str[128];
-    unsigned int count = 0;
 
     while (true) {
-        ++count;
-        sprintf(str, "%010u", count);
+        __asm__("cli");
+        const auto tick = timer_manager->CurrentTick();
+        __asm__("sti");
+
+        sprintf(str, "%010lu", tick);
         FillRectangle(*main_window->Writer(), {24, 28}, {8 * 10, 16}, {0xc6, 0xc6, 0xc6});
         WriteString(*main_window->Writer(), {24, 28}, str, {0, 0, 0});
         layer_manager->Draw(main_window_layer_id);
@@ -130,7 +140,7 @@ extern "C" void KernelMainNewStack(
         __asm__("cli");
 
         if (main_queue->size() == 0) {
-            __asm__("sti");
+            __asm__("sti\n\thlt");
             continue;
         }
 
@@ -143,6 +153,14 @@ extern "C" void KernelMainNewStack(
         switch (msg.type) {
             case Message::kInterruptXHCI:
                 usb::xhci::ProcessEvents();
+                break;
+            case Message::kTimerTimeout:
+                printk("Timer: timeout = %lu, value = %d\n",
+                        msg.arg.timer.timeout, msg.arg.timer.value);
+                if (msg.arg.timer.value > 0) {
+                    timer_manager->AddTimer(
+                            Timer(msg.arg.timer.timeout + 100, msg.arg.timer.value + 1));
+                }
                 break;
             default:
                 Log(kError, "Unknown message type: %d\n", msg.type);

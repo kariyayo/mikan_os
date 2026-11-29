@@ -339,12 +339,22 @@ EFI_STATUS EFIAPI UefiMain(
             Print(L"Unimplemented pixel format: %d\n", gop->Mode->Info->PixelFormat);
             Halt();
     }
-    //typedef void EntryPointType(UINT64, UINT64);
-    typedef void __attribute__((sysv_abi)) EntryPointType(const struct FrameBufferConfig*,
-            const struct MemoryMap*);
-    EntryPointType* entry_point = (EntryPointType*)entry_addr;
-    entry_point(&config, &memmap);
 
+    // RSDPを取得（ACPI PM タイマで使う）
+    VOID* acpi_table = NULL;
+    for (UINTN i = 0; i < system_table->NumberOfTableEntries; ++i) {
+        if (CompareGuid(&gEfiAcpiTableGuid, &system_table->ConfigurationTable[i].VendorGuid)) {
+            acpi_table = system_table->ConfigurationTable[i].VendorTable;
+        }
+    }
+
+    //typedef void EntryPointType(UINT64, UINT64);
+    typedef void __attribute__((sysv_abi)) EntryPointType(
+            const struct FrameBufferConfig*,
+            const struct MemoryMap*,
+            const VOID*);
+    EntryPointType* entry_point = (EntryPointType*)entry_addr;
+    entry_point(&config, &memmap, acpi_table);
 
     Print(L"All done\n");
 
