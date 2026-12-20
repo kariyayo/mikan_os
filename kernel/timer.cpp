@@ -2,6 +2,7 @@
 
 #include "acpi.hpp"
 #include "interrupt.hpp"
+#include "task.hpp"
 
 namespace {
     const uint32_t kCountMax = 0xffffffffu;
@@ -11,8 +12,8 @@ namespace {
     volatile uint32_t& divide_config = *reinterpret_cast<uint32_t*>(0xfee003e0); // Divide Cofiguration レジスタ カウンタの減少スピードの設定
 }
 
-void InitializeLAPICTimer(std::deque<Message>& msg_queue) {
-    timer_manager = new TimerManager(msg_queue);
+void InitializeLAPICTimer() {
+    timer_manager = new TimerManager;
 
     // ビット3,1,0を使って設定する。ビット2は予約領域で0固定
     // つまり以下は 111 と設定している。この場合、分周比は1である
@@ -49,7 +50,7 @@ void StopLAPICTimer() {
 Timer::Timer(unsigned long timeout, int value) : timeout_{timeout}, value_{value} {
 }
 
-TimerManager::TimerManager(std::deque<Message>& msg_queue) : msg_queue_{msg_queue} {
+TimerManager::TimerManager() {
     timers_.push(Timer{std::numeric_limits<unsigned long>::max(), -1});
 }
 
@@ -57,27 +58,44 @@ void TimerManager::AddTimer(const Timer& timer) {
     timers_.push(timer);
 }
 
-void TimerManager::Tick() {
+bool TimerManager::Tick() {
     ++tick_;
+
+    bool task_timer_timeout = false;
     while (true) {
         const auto& t= timers_.top();
         if (t.Timeout() > tick_) {
             break;
         }
 
+        if (t.Value() == kTaskTimerValue) {
+            task_timer_timeout = true;
+            // タスク切り替え用タイマを再登録する
+            timers_.pop();
+            timers_.push(Timer{tick_ + kTaskTimerPeriod, kTaskTimerValue});
+            continue;
+        }
+
         Message m{Message::kTimerTimeout};
         m.arg.timer.timeout = t.Timeout();
         m.arg.timer.value = t.Value();
-        msg_queue_.push_back(m);
+        task_manager->SendMessage(1, m);
 
         timers_.pop();
     }
+
+    return task_timer_timeout;
 }
 
 TimerManager* timer_manager;
 unsigned long lapic_timer_freq;
 
 void LAPICTimerOnInterrupt() {
-    timer_manager->Tick();
+    const bool task_timer_timeout = timer_manager->Tick();
+    NotifyEndOfInterrupt();
+
+    if (task_timer_timeout) {
+        task_manager->SwitchTask();
+    }
 }
 

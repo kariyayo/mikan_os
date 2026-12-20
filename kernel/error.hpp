@@ -28,7 +28,8 @@ class Error {
             kNoWaiter,
             kNoPCIMSI,
             kUnknownPixelFormat,
-            kLastOfCode,
+            kNoSuchTask,
+            kLastOfCode, // この列挙子は常に最後に配置する
         };
 
     private:
@@ -55,6 +56,7 @@ class Error {
             "kNoWaiter",
             "kNoPCIMSI",
             "kUnknownPixelFormat",
+            "kNoSuchTask",
         };
         static_assert(Error::Code::kLastOfCode == code_names_.size());
 
