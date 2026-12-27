@@ -33,6 +33,7 @@
 #include "acpi.hpp"
 #include "keyboard.hpp"
 #include "task.hpp"
+#include "terminal.hpp"
 
 int printk(const char* format, ...) {
     va_list ap;
@@ -233,11 +234,14 @@ extern "C" void KernelMainNewStack(
     timer_manager->AddTimer(Timer{kTimer05Sec, kTextboxCursorTimer});
     bool textbox_cursor_visible = false;
 
-    // マルチタスク機能を初期化して3つのタスクを生成する
     InitializeTask();
     Task& main_task = task_manager->CurrentTask();
     const uint64_t taskb_id = task_manager->NewTask()
         .InitContext(TaskB, 45)
+        .Wakeup()
+        .ID();
+    const uint64_t task_terminal_id = task_manager->NewTask()
+        .InitContext(TaskTerminal, 0)
         .Wakeup()
         .ID();
 
@@ -281,6 +285,10 @@ extern "C" void KernelMainNewStack(
                     textbox_cursor_visible = !textbox_cursor_visible;
                     DrawTextCursor(textbox_cursor_visible);
                     layer_manager->Draw(text_window_layer_id);
+
+                    __asm__("cli");
+                    task_manager->SendMessage(task_terminal_id, *msg);
+                    __asm__("sti");
                 }
                 break;
             case Message::kKeyPush:
@@ -293,9 +301,18 @@ extern "C" void KernelMainNewStack(
                         printk("wakeup TaskB: %s\n", task_manager->Wakeup(taskb_id).Name());
                     }
                 } else {
-                    printk("key push not handled: keycode %02x, ascii %02x\n",
-                            msg->arg.keyboard.keycode,
-                            msg->arg.keyboard.ascii);
+                    __asm__("cli");
+                    auto task_it = layer_task_map->find(act);
+                    __asm__("sti");
+                    if (task_it != layer_task_map->end()) {
+                        __asm__("cli");
+                        task_manager->SendMessage(task_it->second, *msg);
+                        __asm__("sti");
+                    } else {
+                        printk("key push not handled: keycode %02x, ascii %02x\n",
+                                msg->arg.keyboard.keycode,
+                                msg->arg.keyboard.ascii);
+                    }
                 }
                 break;
             case Message::kLayer:
